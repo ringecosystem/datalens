@@ -20,7 +20,7 @@ Authority: `crates/provider/src/metrics.rs`, `crates/engine/src/metrics.rs`, `de
 | `datalens_fill_job_duration_seconds` | `chain`, `dataset`, `outcome` | Claim to commit |
 | `datalens_follow_lag_blocks` | `chain` | Latest head minus the lowest followed head |
 | `datalens_reorgs_total` | `chain` | Unsafe rollbacks |
-| `datalens_finality_violations_total` | `chain` | Forks at or below safe |
+| `datalens_finality_violations_total` | `chain` | Forks reaching promoted follow data |
 | `datalens_subscriptions` | `chain`, `dataset` | Unexpired watches |
 | `datalens_follow_halted` | `chain` | 1 when follow is halted |
 

@@ -31,7 +31,14 @@ async fn followed(store: &Store, pool: &PgPool, head: u64, promoted: u64) -> Sel
         .await
         .unwrap();
     store
-        .advance_follow_promoted(&mut tx, chain(), Dataset::EvmLogs, selector, promoted)
+        .advance_follow_promoted(
+            &mut tx,
+            chain(),
+            Dataset::EvmLogs,
+            selector,
+            promoted,
+            &PARENT,
+        )
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -53,6 +60,7 @@ async fn a_rewind_at_or_below_promoted_keeps_promotion_and_parks_the_head_there(
     assert_eq!(rewound[0].selector_id, selector);
     assert_eq!(rewound[0].head_block, 110);
     assert_eq!(rewound[0].head_hash, B256::ZERO);
+    assert_eq!(rewound[0].promoted_hash, Some(PARENT));
     assert_eq!(rewound[0].promoted_to, 110);
     assert_eq!(rewound[0].finalized_to, 99);
 }

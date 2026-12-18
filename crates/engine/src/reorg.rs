@@ -40,7 +40,6 @@ impl QueryEngine {
     pub(crate) async fn check_heads(
         &self,
         chain: &Chain,
-        heads: &Heads,
         progress: &[FollowProgress],
         canon: &mut Canon,
     ) -> Result<HeadCheck, Error> {
@@ -54,7 +53,7 @@ impl QueryEngine {
         for (number, hashes) in &points {
             let canonical = self.canonical(chain, canon, *number).await?;
             if hashes.iter().any(|hash| Some(*hash) != canonical) {
-                self.roll_back(chain, heads, *number, canon).await?;
+                self.roll_back(chain, *number, canon).await?;
                 return Ok(HeadCheck::Reorged);
             }
         }
@@ -100,7 +99,6 @@ impl QueryEngine {
     pub(crate) async fn roll_back(
         &self,
         chain: &Chain,
-        heads: &Heads,
         detected: u64,
         canon: &mut Canon,
     ) -> Result<bool, Error> {
@@ -138,8 +136,39 @@ impl QueryEngine {
             return Ok(false);
         };
 
-        let fork = first_bad.min(canon.latest + 1);
-        let parent = match fork.checked_sub(1) {
+        let max_promoted_to = progress
+            .iter()
+            .filter_map(|row| {
+                u64::try_from(row.promoted_to)
+                    .ok()
+                    .filter(|height| *height >= row.from_block)
+            })
+            .max();
+        let mut fork = first_bad.min(canon.latest + 1);
+        let mut common = points.range(..fork).next_back().map(|(&height, _)| height);
+        if let Some(height) =
+            max_promoted_to.filter(|height| *height < fork && common <= Some(*height))
+        {
+            let mut anchors: BTreeSet<_> = progress
+                .iter()
+                .filter(|row| row.promoted_to == height as i64)
+                .filter_map(|row| row.promoted_hash.map(|hash| (height, hash)))
+                .collect();
+            if anchors.is_empty() {
+                anchors.extend(store.latest_durable_hashes(chain.id(), height).await?);
+            }
+            for (number, hash) in anchors {
+                if self.canonical(chain, canon, number).await? != Some(hash) {
+                    fork = fork.min(number);
+                } else {
+                    common = common.max(Some(number));
+                }
+            }
+        }
+        let replay_from = common
+            .map_or(unpromoted_from, |height| height + 1)
+            .min(fork);
+        let parent = match replay_from.checked_sub(1) {
             None => B256::ZERO,
             Some(parent) => self
                 .canonical(chain, canon, parent)
@@ -148,7 +177,7 @@ impl QueryEngine {
         };
         // Every searched point may be bad when the fork starts under them, for example under
         // promoted rows. A stored parent off the canonical chain shows that.
-        let deeper = match fork.checked_sub(1) {
+        let deeper = match replay_from.checked_sub(1) {
             Some(below) if lowest => self
                 .stored_hash_at(chain, below)
                 .await?
@@ -157,16 +186,16 @@ impl QueryEngine {
         };
         let mut tx = store.pool().begin().await.map_err(StoreError::from)?;
         store
-            .delete_unsafe_logs_from(&mut tx, chain.id(), fork)
+            .delete_unsafe_logs_from(&mut tx, chain.id(), replay_from)
             .await?;
         store
-            .delete_unsafe_blocks_from(&mut tx, chain.id(), fork)
+            .delete_unsafe_blocks_from(&mut tx, chain.id(), replay_from)
             .await?;
         store
-            .delete_unsafe_senders_from(&mut tx, chain.id(), fork)
+            .delete_unsafe_senders_from(&mut tx, chain.id(), replay_from)
             .await?;
         store
-            .rewind_follow(&mut tx, chain.id(), fork, &parent)
+            .rewind_follow(&mut tx, chain.id(), replay_from, &parent)
             .await?;
         tx.commit().await.map_err(StoreError::from)?;
 
@@ -174,12 +203,19 @@ impl QueryEngine {
         self.inner.metrics.count_reorg(name);
         warn!(
             chain = name,
-            fork, detected, "rolled back unsafe rows after a fork"
+            fork, replay_from, detected, "rolled back unsafe rows after a fork"
         );
-        if fork <= heads.safe || (deeper && fork - 1 <= heads.safe) {
+        let conflict = if deeper { replay_from } else { fork };
+        if reaches_promoted(conflict, deeper, max_promoted_to) {
             self.inner.metrics.count_finality_violation(name);
-            self.halt(chain, "fork is at or below the safe head")
+            self.halt(chain, "fork reaches promoted follow data")
                 .await?;
+        } else if common < max_promoted_to {
+            self.halt(
+                chain,
+                "cannot verify the legacy promoted boundary after a fork",
+            )
+            .await?;
         } else if deeper || beyond_window {
             self.halt(chain, "fork is deeper than reorg_window_blocks")
                 .await?;
@@ -269,11 +305,31 @@ impl QueryEngine {
     }
 }
 
+fn reaches_promoted(fork: u64, deeper: bool, max_promoted_to: Option<u64>) -> bool {
+    let first_bad = if deeper { fork.saturating_sub(1) } else { fork };
+    max_promoted_to.is_some_and(|height| first_bad <= height)
+}
+
 /// A follow head with an unknown hash (fresh progress) proves nothing and is skipped.
 fn add_head(points: &mut Points, row: &FollowProgress) {
     if let Ok(head) = u64::try_from(row.head_block)
         && row.head_hash != B256::ZERO
     {
         points.entry(head).or_default().insert(row.head_hash);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reaches_promoted;
+
+    #[test]
+    fn only_a_conflicting_height_at_or_below_promotion_violates_finality() {
+        assert!(!reaches_promoted(0, false, None));
+        assert!(reaches_promoted(0, false, Some(0)));
+        assert!(!reaches_promoted(14_302_111, false, Some(14_302_110)));
+        assert!(reaches_promoted(14_302_111, true, Some(14_302_110)));
+        assert!(!reaches_promoted(14_302_111, true, Some(14_302_109)));
+        assert!(reaches_promoted(14_302_111, false, Some(14_302_112)));
     }
 }

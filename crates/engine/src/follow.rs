@@ -78,10 +78,7 @@ impl QueryEngine {
         }
 
         let mut canon = Canon::new(heads);
-        if let HeadCheck::Reorged = self
-            .check_heads(chain, heads, &progress, &mut canon)
-            .await?
-        {
+        if let HeadCheck::Reorged = self.check_heads(chain, &progress, &mut canon).await? {
             return Ok(());
         }
         let ids: Vec<SelectorId> = progress.iter().map(|row| row.selector_id).collect();
@@ -168,7 +165,7 @@ impl QueryEngine {
         let mut parent = (row.head_hash != B256::ZERO).then_some(row.head_hash);
         for header in &headers {
             if parent.is_some_and(|parent| parent != header.parent_hash) {
-                self.roll_back(chain, heads, header.number.saturating_sub(1), canon)
+                self.roll_back(chain, header.number.saturating_sub(1), canon)
                     .await?;
                 return Ok(Step::Reorged);
             }
@@ -183,7 +180,7 @@ impl QueryEngine {
         let mut tx = store.pool().begin().await.map_err(StoreError::from)?;
         if let Err(error) = store.insert_blocks(&mut tx, chain.id(), &headers).await {
             drop(tx);
-            return self.after_conflict(chain, heads, error, canon).await;
+            return self.after_conflict(chain, error, canon).await;
         }
         store
             .advance_follow_head(
@@ -236,7 +233,7 @@ impl QueryEngine {
                 }
             }
             if self
-                .follow_group(chain, heads, &members, span, watchers, hashes, canon)
+                .follow_group(chain, &members, span, watchers, hashes, canon)
                 .await?
                 == Step::Reorged
             {
@@ -247,11 +244,9 @@ impl QueryEngine {
         Ok(Step::Done)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn follow_group(
         &self,
         chain: &Chain,
-        heads: &Heads,
         members: &[(FollowProgress, LogSelector)],
         span: BlockRange,
         watchers: &Watchers,
@@ -312,7 +307,7 @@ impl QueryEngine {
         let mut tx = store.pool().begin().await.map_err(StoreError::from)?;
         if let Err(error) = store.insert_logs(&mut tx, chain.id(), &rows).await {
             drop(tx);
-            return self.after_conflict(chain, heads, error, canon).await;
+            return self.after_conflict(chain, error, canon).await;
         }
         for (row, _) in members {
             store
@@ -340,13 +335,12 @@ impl QueryEngine {
     async fn after_conflict(
         &self,
         chain: &Chain,
-        heads: &Heads,
         error: StoreError,
         canon: &mut Canon,
     ) -> Result<Step, Error> {
         match error {
             StoreError::Reorg { block } => {
-                self.roll_back(chain, heads, block, canon).await?;
+                self.roll_back(chain, block, canon).await?;
                 Ok(Step::Reorged)
             }
             other => Err(other.into()),
@@ -393,16 +387,27 @@ impl QueryEngine {
                 let end_hash = if end == head && row.head_hash != B256::ZERO {
                     row.head_hash
                 } else {
-                    match self.stored_hash(chain, selector, end).await? {
+                    let stored = match selector {
+                        Selector::Blocks => store.hash_at(chain.id(), end).await?,
+                        Selector::Logs(_) => self.stored_hash_at(chain, end).await?,
+                    };
+                    match stored {
                         Some(hash) => hash,
-                        None => continue 'rows,
+                        None if matches!(selector, Selector::Blocks) => continue 'rows,
+                        None if end == promoted_to as u64 && promoted_to > row.promoted_to => {
+                            let Some(hash) = self.canonical(chain, canon, end).await? else {
+                                continue 'rows;
+                            };
+                            hash
+                        }
+                        None => B256::ZERO,
                     }
                 };
                 planned.push((segment, finality, end_hash));
             }
-            if planned.is_empty() {
+            let Some(&(_, _, promoted_hash)) = planned.last() else {
                 continue;
-            }
+            };
             let mut tx = store.pool().begin().await.map_err(StoreError::from)?;
             match self
                 .promote(
@@ -411,7 +416,7 @@ impl QueryEngine {
                     row,
                     selector,
                     &planned,
-                    promoted_to,
+                    (promoted_to, promoted_hash),
                     finalized_to,
                 )
                 .await
@@ -419,7 +424,7 @@ impl QueryEngine {
                 Ok(()) => tx.commit().await.map_err(StoreError::from)?,
                 Err(StoreError::Reorg { block }) => {
                     drop(tx);
-                    self.roll_back(chain, heads, block, canon).await?;
+                    self.roll_back(chain, block, canon).await?;
                     return Ok(());
                 }
                 Err(error) => return Err(error.into()),
@@ -436,7 +441,7 @@ impl QueryEngine {
         row: &FollowProgress,
         selector: &Selector,
         planned: &[(BlockRange, Finality, B256)],
-        promoted_to: i64,
+        (promoted_to, promoted_hash): (i64, B256),
         finalized_to: i64,
     ) -> Result<(), StoreError> {
         let store = &self.inner.store;
@@ -475,6 +480,7 @@ impl QueryEngine {
                     row.dataset,
                     row.selector_id,
                     promoted_to as u64,
+                    &promoted_hash,
                 )
                 .await?;
         }
@@ -490,24 +496,6 @@ impl QueryEngine {
                 .await?;
         }
         Ok(())
-    }
-
-    /// The hash stored at `number`. For logs with no row there, any hash passes promotion's
-    /// end check, so zero stands in.
-    async fn stored_hash(
-        &self,
-        chain: &Chain,
-        selector: &Selector,
-        number: u64,
-    ) -> Result<Option<B256>, Error> {
-        Ok(match selector {
-            Selector::Blocks => self.inner.store.hash_at(chain.id(), number).await?,
-            Selector::Logs(_) => Some(
-                self.stored_hash_at(chain, number)
-                    .await?
-                    .unwrap_or(B256::ZERO),
-            ),
-        })
     }
 
     /// Splits follow calls evenly across the applications that asked for them.
