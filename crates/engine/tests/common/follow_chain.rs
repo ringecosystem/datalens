@@ -143,7 +143,11 @@ impl FollowChain {
 
     /// Replaces the hash of every block from `from` on, as a reorg would.
     pub fn reorg_from(&self, from: u64, salt: u8) {
-        self.state.lock().unwrap().forks.push((from, salt));
+        let mut state = self.state.lock().unwrap();
+        state.forks.push((from, salt));
+        if state.empty_block.is_some_and(|number| number >= from) {
+            state.empty_block = None;
+        }
     }
 
     pub fn limit_logs(&self, blocks: Option<u64>) {

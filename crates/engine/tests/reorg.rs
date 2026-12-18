@@ -279,9 +279,9 @@ async fn a_fork_through_promoted_data_halts_follow_and_keeps_durable_rows(pool: 
     );
 }
 
-async fn sparse_fork(pool: &PgPool, fork: u64) -> (QueryEngine, Registry) {
+async fn sparse_chain(pool: &PgPool, empty: u64) -> (FollowChain, QueryEngine, Registry) {
     let mock = FollowChain::spawn(100).await;
-    mock.omit_logs_at(101);
+    mock.omit_logs_at(empty);
     let mut chain = follow_chain("ethereum", 1, mock.rpc.url());
     chain.settings.head_mode = datalens_evm::HeadMode::Lag {
         safe_lag_blocks: 2,
@@ -294,12 +294,94 @@ async fn sparse_fork(pool: &PgPool, fork: u64) -> (QueryEngine, Registry) {
         .await
         .unwrap();
     engine.tick_once(&ethereum()).await.unwrap();
-    mock.advance(2);
+    mock.advance(1);
+    engine.tick_once(&ethereum()).await.unwrap();
+    mock.advance(1);
     engine.tick_once(&ethereum()).await.unwrap();
     let store = engine.store();
     let progress = store.list_follow(chain_id()).await.unwrap();
     assert_eq!(progress[0].promoted_to, 100);
+    assert_eq!(progress[0].promoted_hash, Some(mock.hash(100)));
     assert_eq!(progress[0].head_block, 102);
+    (mock, engine, registry)
+}
+
+#[sqlx::test(migrations = false)]
+async fn pre_migration_progress_still_checks_the_last_durable_log(pool: PgPool) {
+    let (mock, engine, _) = sparse_chain(&pool, 101).await;
+    sqlx::query("update follow_progress set promoted_hash = null")
+        .execute(&pool)
+        .await
+        .unwrap();
+    mock.reorg_from(100, 9);
+    mock.advance(2);
+    engine.tick_once(&ethereum()).await.unwrap();
+    assert_eq!(
+        engine
+            .store()
+            .follow_halt(chain_id())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("fork reaches promoted follow data")
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_new_log_in_a_promoted_empty_block_halts_follow(pool: PgPool) {
+    let (mock, engine, registry) = sparse_chain(&pool, 100).await;
+    let original = mock.hash(100);
+    mock.reorg_from(100, 9);
+    mock.advance(2);
+    engine.tick_once(&ethereum()).await.unwrap();
+    engine.tick_once(&ethereum()).await.unwrap();
+    let store = engine.store();
+    assert_eq!(
+        store.follow_halt(chain_id()).await.unwrap().as_deref(),
+        Some("fork reaches promoted follow data")
+    );
+    assert!(
+        metrics_text(&registry)
+            .contains("datalens_finality_violations_total{chain=\"ethereum\"} 1")
+    );
+    let progress = store.list_follow(chain_id()).await.unwrap();
+    assert_eq!(progress[0].promoted_hash, Some(original));
+    let block = range(100, 100);
+    assert_eq!(mock.logs(&usdc(), block).len(), 1);
+    let ask = request("ethereum", usdc(), block, QueryFinality::DurableOnly);
+    let response = engine.query(&caller(), ask).await.unwrap();
+    assert_eq!(response.served, Some(block));
+    assert!(response.rows.is_empty());
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_new_log_in_an_unsafe_gap_is_replayed_and_promoted(pool: PgPool) {
+    let (mock, engine, _) = sparse_chain(&pool, 101).await;
+    mock.reorg_from(101, 9);
+    mock.advance(2);
+    engine.tick_once(&ethereum()).await.unwrap();
+    let store = engine.store();
+    assert_eq!(store.follow_halt(chain_id()).await.unwrap(), None);
+    assert_eq!(
+        store.list_follow(chain_id()).await.unwrap()[0].head_block,
+        100
+    );
+    engine.tick_once(&ethereum()).await.unwrap();
+    engine.tick_once(&ethereum()).await.unwrap();
+    let blocks = range(101, 102);
+    let ask = request("ethereum", usdc(), blocks, QueryFinality::DurableOnly);
+    let response = engine.query(&caller(), ask).await.unwrap();
+    assert_eq!(response.served, Some(blocks));
+    assert_eq!(response.rows.len(), 2);
+    assert_eq!(
+        response.rows,
+        records(mock.logs(&usdc(), blocks), Finality::Safe)
+    );
+}
+
+async fn sparse_fork(pool: &PgPool, fork: u64) -> (QueryEngine, Registry) {
+    let (mock, engine, registry) = sparse_chain(pool, 101).await;
+    let store = engine.store();
     assert_eq!(
         store
             .unsafe_hashes(chain_id(), range(101, 102))
@@ -355,7 +437,7 @@ async fn sparse_logs_allow_an_unpromoted_tip_to_roll_back(pool: PgPool) {
     assert_eq!(store.follow_halt(chain_id()).await.unwrap(), None);
     assert_eq!(
         store.list_follow(chain_id()).await.unwrap()[0].head_block,
-        101
+        100
     );
     assert!(
         !metrics_text(&registry)

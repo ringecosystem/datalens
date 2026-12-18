@@ -43,7 +43,14 @@ async fn rewind_moves_only_follow_rows_at_or_above_the_fork(pool: PgPool) {
             .await
             .unwrap();
         store
-            .advance_follow_promoted(&mut tx, chain, Dataset::EvmLogs, selector, promoted)
+            .advance_follow_promoted(
+                &mut tx,
+                chain,
+                Dataset::EvmLogs,
+                selector,
+                promoted,
+                &B256::repeat_byte(byte),
+            )
             .await
             .unwrap();
         selectors.push(selector);

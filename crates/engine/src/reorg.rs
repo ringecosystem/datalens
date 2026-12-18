@@ -145,14 +145,30 @@ impl QueryEngine {
             })
             .max();
         let mut fork = first_bad.min(canon.latest + 1);
-        if lowest && let Some(height) = max_promoted_to.filter(|height| *height < fork) {
-            for (number, hash) in store.latest_durable_hashes(chain.id(), height).await? {
+        let mut common = points.range(..fork).next_back().map(|(&height, _)| height);
+        if let Some(height) =
+            max_promoted_to.filter(|height| *height < fork && common <= Some(*height))
+        {
+            let mut anchors: BTreeSet<_> = progress
+                .iter()
+                .filter(|row| row.promoted_to == height as i64)
+                .filter_map(|row| row.promoted_hash.map(|hash| (height, hash)))
+                .collect();
+            if anchors.is_empty() {
+                anchors.extend(store.latest_durable_hashes(chain.id(), height).await?);
+            }
+            for (number, hash) in anchors {
                 if self.canonical(chain, canon, number).await? != Some(hash) {
                     fork = fork.min(number);
+                } else {
+                    common = common.max(Some(number));
                 }
             }
         }
-        let parent = match fork.checked_sub(1) {
+        let replay_from = common
+            .map_or(unpromoted_from, |height| height + 1)
+            .min(fork);
+        let parent = match replay_from.checked_sub(1) {
             None => B256::ZERO,
             Some(parent) => self
                 .canonical(chain, canon, parent)
@@ -161,7 +177,7 @@ impl QueryEngine {
         };
         // Every searched point may be bad when the fork starts under them, for example under
         // promoted rows. A stored parent off the canonical chain shows that.
-        let deeper = match fork.checked_sub(1) {
+        let deeper = match replay_from.checked_sub(1) {
             Some(below) if lowest => self
                 .stored_hash_at(chain, below)
                 .await?
@@ -170,16 +186,16 @@ impl QueryEngine {
         };
         let mut tx = store.pool().begin().await.map_err(StoreError::from)?;
         store
-            .delete_unsafe_logs_from(&mut tx, chain.id(), fork)
+            .delete_unsafe_logs_from(&mut tx, chain.id(), replay_from)
             .await?;
         store
-            .delete_unsafe_blocks_from(&mut tx, chain.id(), fork)
+            .delete_unsafe_blocks_from(&mut tx, chain.id(), replay_from)
             .await?;
         store
-            .delete_unsafe_senders_from(&mut tx, chain.id(), fork)
+            .delete_unsafe_senders_from(&mut tx, chain.id(), replay_from)
             .await?;
         store
-            .rewind_follow(&mut tx, chain.id(), fork, &parent)
+            .rewind_follow(&mut tx, chain.id(), replay_from, &parent)
             .await?;
         tx.commit().await.map_err(StoreError::from)?;
 
@@ -187,9 +203,10 @@ impl QueryEngine {
         self.inner.metrics.count_reorg(name);
         warn!(
             chain = name,
-            fork, detected, "rolled back unsafe rows after a fork"
+            fork, replay_from, detected, "rolled back unsafe rows after a fork"
         );
-        if reaches_promoted(fork, deeper, max_promoted_to) {
+        let conflict = if deeper { replay_from } else { fork };
+        if reaches_promoted(conflict, deeper, max_promoted_to) {
             self.inner.metrics.count_finality_violation(name);
             self.halt(chain, "fork reaches promoted follow data")
                 .await?;

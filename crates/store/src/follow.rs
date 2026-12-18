@@ -14,6 +14,7 @@ pub struct FollowProgress {
     pub head_block: i64,
     pub head_hash: B256,
     pub promoted_to: i64,
+    pub promoted_hash: Option<B256>,
     /// Highest block raised to `finalized`. Never above `promoted_to`.
     pub finalized_to: i64,
 }
@@ -63,7 +64,7 @@ impl Store {
              set head_block = $4, head_hash = $5
              where chain_id = $1 and dataset = $2 and selector_id = $3 and head_block <= $4
              returning chain_id, dataset, selector_id, from_block, head_block, head_hash, promoted_to,
-                       finalized_to",
+                       finalized_to, promoted_hash",
         )
         .bind(chain.get())
         .bind(dataset.as_str())
@@ -90,6 +91,7 @@ impl Store {
         dataset: Dataset,
         selector_id: SelectorId,
         promoted_to: u64,
+        promoted_hash: &B256,
     ) -> Result<FollowProgress, StoreError> {
         let promoted_to = u64_to_i64(promoted_to, "promoted block")?;
         let current = self.follow_row_tx(tx, chain, dataset, selector_id).await?;
@@ -103,15 +105,16 @@ impl Store {
         }
         let updated: Option<FollowRow> = sqlx::query_as(
             "update follow_progress
-             set promoted_to = $4
+             set promoted_to = $4, promoted_hash = $5
              where chain_id = $1 and dataset = $2 and selector_id = $3
              returning chain_id, dataset, selector_id, from_block, head_block, head_hash, promoted_to,
-                       finalized_to",
+                       finalized_to, promoted_hash",
         )
         .bind(chain.get())
         .bind(dataset.as_str())
         .bind(selector_id.get())
         .bind(promoted_to)
+        .bind(promoted_hash.as_slice())
         .fetch_optional(&mut **tx)
         .await?;
         follow_from_row(updated.ok_or_else(|| StoreError::not_found("follow progress not found"))?)
@@ -138,7 +141,7 @@ impl Store {
                  head_block = greatest(least(head_block, $2), promoted_to)
              where chain_id = $1 and head_block >= $3
              returning chain_id, dataset, selector_id, from_block, head_block, head_hash, promoted_to,
-                       finalized_to",
+                       finalized_to, promoted_hash",
         )
         .bind(chain.get())
         .bind(head)
@@ -172,7 +175,7 @@ impl Store {
              set finalized_to = $4
              where chain_id = $1 and dataset = $2 and selector_id = $3
              returning chain_id, dataset, selector_id, from_block, head_block, head_hash, promoted_to,
-                       finalized_to",
+                       finalized_to, promoted_hash",
         )
         .bind(chain.get())
         .bind(dataset.as_str())
@@ -261,7 +264,7 @@ impl Store {
     pub async fn list_follow(&self, chain: ChainId) -> Result<Vec<FollowProgress>, StoreError> {
         let rows: Vec<FollowRow> = sqlx::query_as(
             "select chain_id, dataset, selector_id, from_block, head_block, head_hash, promoted_to,
-                    finalized_to
+                    finalized_to, promoted_hash
              from follow_progress
              where chain_id = $1
              order by dataset, selector_id",
@@ -280,7 +283,7 @@ impl Store {
     ) -> Result<FollowProgress, StoreError> {
         let row: Option<FollowRow> = sqlx::query_as(
             "select chain_id, dataset, selector_id, from_block, head_block, head_hash, promoted_to,
-                    finalized_to
+                    finalized_to, promoted_hash
              from follow_progress
              where chain_id = $1 and dataset = $2 and selector_id = $3",
         )
@@ -301,7 +304,7 @@ impl Store {
     ) -> Result<FollowProgress, StoreError> {
         let row: Option<FollowRow> = sqlx::query_as(
             "select chain_id, dataset, selector_id, from_block, head_block, head_hash, promoted_to,
-                    finalized_to
+                    finalized_to, promoted_hash
              from follow_progress
              where chain_id = $1 and dataset = $2 and selector_id = $3
              for update",
@@ -315,7 +318,17 @@ impl Store {
     }
 }
 
-type FollowRow = (i32, String, i64, i64, i64, Vec<u8>, i64, i64);
+type FollowRow = (
+    i32,
+    String,
+    i64,
+    i64,
+    i64,
+    Vec<u8>,
+    i64,
+    i64,
+    Option<Vec<u8>>,
+);
 
 fn follow_from_row(row: FollowRow) -> Result<FollowProgress, StoreError> {
     let (
@@ -327,6 +340,7 @@ fn follow_from_row(row: FollowRow) -> Result<FollowProgress, StoreError> {
         head_hash,
         promoted_to,
         finalized_to,
+        promoted_hash,
     ) = row;
     Ok(FollowProgress {
         chain_id: chain_from_db(chain_id)?,
@@ -336,6 +350,7 @@ fn follow_from_row(row: FollowRow) -> Result<FollowProgress, StoreError> {
         head_block,
         head_hash: b256_from_db(&head_hash)?,
         promoted_to,
+        promoted_hash: promoted_hash.as_deref().map(b256_from_db).transpose()?,
         finalized_to,
     })
 }

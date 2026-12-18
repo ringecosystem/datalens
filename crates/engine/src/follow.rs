@@ -387,16 +387,27 @@ impl QueryEngine {
                 let end_hash = if end == head && row.head_hash != B256::ZERO {
                     row.head_hash
                 } else {
-                    match self.stored_hash(chain, selector, end).await? {
+                    let stored = match selector {
+                        Selector::Blocks => store.hash_at(chain.id(), end).await?,
+                        Selector::Logs(_) => self.stored_hash_at(chain, end).await?,
+                    };
+                    match stored {
                         Some(hash) => hash,
-                        None => continue 'rows,
+                        None if matches!(selector, Selector::Blocks) => continue 'rows,
+                        None if end == promoted_to as u64 && promoted_to > row.promoted_to => {
+                            let Some(hash) = self.canonical(chain, canon, end).await? else {
+                                continue 'rows;
+                            };
+                            hash
+                        }
+                        None => B256::ZERO,
                     }
                 };
                 planned.push((segment, finality, end_hash));
             }
-            if planned.is_empty() {
+            let Some(&(_, _, promoted_hash)) = planned.last() else {
                 continue;
-            }
+            };
             let mut tx = store.pool().begin().await.map_err(StoreError::from)?;
             match self
                 .promote(
@@ -405,7 +416,7 @@ impl QueryEngine {
                     row,
                     selector,
                     &planned,
-                    promoted_to,
+                    (promoted_to, promoted_hash),
                     finalized_to,
                 )
                 .await
@@ -430,7 +441,7 @@ impl QueryEngine {
         row: &FollowProgress,
         selector: &Selector,
         planned: &[(BlockRange, Finality, B256)],
-        promoted_to: i64,
+        (promoted_to, promoted_hash): (i64, B256),
         finalized_to: i64,
     ) -> Result<(), StoreError> {
         let store = &self.inner.store;
@@ -469,6 +480,7 @@ impl QueryEngine {
                     row.dataset,
                     row.selector_id,
                     promoted_to as u64,
+                    &promoted_hash,
                 )
                 .await?;
         }
@@ -484,24 +496,6 @@ impl QueryEngine {
                 .await?;
         }
         Ok(())
-    }
-
-    /// The hash stored at `number`. For logs with no row there, any hash passes promotion's
-    /// end check, so zero stands in.
-    async fn stored_hash(
-        &self,
-        chain: &Chain,
-        selector: &Selector,
-        number: u64,
-    ) -> Result<Option<B256>, Error> {
-        Ok(match selector {
-            Selector::Blocks => self.inner.store.hash_at(chain.id(), number).await?,
-            Selector::Logs(_) => Some(
-                self.stored_hash_at(chain, number)
-                    .await?
-                    .unwrap_or(B256::ZERO),
-            ),
-        })
     }
 
     /// Splits follow calls evenly across the applications that asked for them.

@@ -153,10 +153,11 @@ async fn follow_inits_advances_and_rewinds(pool: PgPool) {
     assert_eq!(row.head_block, 110);
     assert_eq!(row.head_hash, B256::repeat_byte(0x02));
     let row = store
-        .advance_follow_promoted(&mut tx, chain, Dataset::EvmBlocks, selector, 105)
+        .advance_follow_promoted(&mut tx, chain, Dataset::EvmBlocks, selector, 105, &hash)
         .await
         .unwrap();
     assert_eq!(row.promoted_to, 105);
+    assert_eq!(row.promoted_hash, Some(hash));
     let rewound = store
         .rewind_follow(&mut tx, chain, 108, &B256::repeat_byte(0x07))
         .await
