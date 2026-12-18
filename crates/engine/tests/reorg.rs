@@ -279,6 +279,90 @@ async fn a_fork_through_promoted_data_halts_follow_and_keeps_durable_rows(pool: 
     );
 }
 
+async fn sparse_fork(pool: &PgPool, fork: u64) -> (QueryEngine, Registry) {
+    let mock = FollowChain::spawn(100).await;
+    mock.omit_logs_at(101);
+    let mut chain = follow_chain("ethereum", 1, mock.rpc.url());
+    chain.settings.head_mode = datalens_evm::HeadMode::Lag {
+        safe_lag_blocks: 2,
+        finalized_lag_blocks: 4,
+    };
+    let registry = Registry::new();
+    let engine = follow_engine(pool, vec![chain], follow_settings(), &registry).await;
+    engine
+        .watch(&caller(), watch("ethereum", Dataset::EvmLogs, Some(usdc())))
+        .await
+        .unwrap();
+    engine.tick_once(&ethereum()).await.unwrap();
+    mock.advance(2);
+    engine.tick_once(&ethereum()).await.unwrap();
+    let store = engine.store();
+    let progress = store.list_follow(chain_id()).await.unwrap();
+    assert_eq!(progress[0].promoted_to, 100);
+    assert_eq!(progress[0].head_block, 102);
+    assert_eq!(
+        store
+            .unsafe_hashes(chain_id(), range(101, 102))
+            .await
+            .unwrap(),
+        vec![(102, mock.hash(102))]
+    );
+
+    let promoted_hash = mock.hash(100);
+    mock.reorg_from(fork, 9);
+    mock.advance(2);
+    let heads = engine.tick_once(&ethereum()).await.unwrap();
+    assert_eq!(heads.safe, 102);
+    let (rows, _) = store
+        .read_logs(chain_id(), &usdc(), range(100, 101), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].block_hash, promoted_hash);
+    assert_eq!(rows[0].finality, Finality::Safe);
+    assert!(
+        store
+            .unsafe_hashes(chain_id(), range(101, 102))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    (engine, registry)
+}
+
+#[sqlx::test(migrations = false)]
+async fn sparse_logs_cannot_hide_a_fork_at_the_promoted_boundary(pool: PgPool) {
+    let (engine, registry) = sparse_fork(&pool, 100).await;
+    assert_eq!(
+        engine
+            .store()
+            .follow_halt(chain_id())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("fork reaches promoted follow data")
+    );
+    assert!(
+        metrics_text(&registry)
+            .contains("datalens_finality_violations_total{chain=\"ethereum\"} 1")
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn sparse_logs_allow_an_unpromoted_tip_to_roll_back(pool: PgPool) {
+    let (engine, registry) = sparse_fork(&pool, 102).await;
+    let store = engine.store();
+    assert_eq!(store.follow_halt(chain_id()).await.unwrap(), None);
+    assert_eq!(
+        store.list_follow(chain_id()).await.unwrap()[0].head_block,
+        101
+    );
+    assert!(
+        !metrics_text(&registry)
+            .contains("datalens_finality_violations_total{chain=\"ethereum\"} 1")
+    );
+}
+
 const CHAINS: [&str; 8] = [
     "ethereum", "base", "arbitrum", "optimism", "polygon", "bsc", "gnosis", "linea",
 ];

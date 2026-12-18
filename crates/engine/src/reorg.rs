@@ -136,7 +136,22 @@ impl QueryEngine {
             return Ok(false);
         };
 
-        let fork = first_bad.min(canon.latest + 1);
+        let max_promoted_to = progress
+            .iter()
+            .filter_map(|row| {
+                u64::try_from(row.promoted_to)
+                    .ok()
+                    .filter(|height| *height >= row.from_block)
+            })
+            .max();
+        let mut fork = first_bad.min(canon.latest + 1);
+        if lowest && let Some(height) = max_promoted_to.filter(|height| *height < fork) {
+            for (number, hash) in store.latest_durable_hashes(chain.id(), height).await? {
+                if self.canonical(chain, canon, number).await? != Some(hash) {
+                    fork = fork.min(number);
+                }
+            }
+        }
         let parent = match fork.checked_sub(1) {
             None => B256::ZERO,
             Some(parent) => self
@@ -174,14 +189,6 @@ impl QueryEngine {
             chain = name,
             fork, detected, "rolled back unsafe rows after a fork"
         );
-        let max_promoted_to = progress
-            .iter()
-            .filter_map(|row| {
-                u64::try_from(row.promoted_to)
-                    .ok()
-                    .filter(|height| *height >= row.from_block)
-            })
-            .max();
         if reaches_promoted(fork, deeper, max_promoted_to) {
             self.inner.metrics.count_finality_violation(name);
             self.halt(chain, "fork reaches promoted follow data")

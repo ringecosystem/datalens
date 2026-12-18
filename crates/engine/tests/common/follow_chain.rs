@@ -35,6 +35,7 @@ struct State {
     logs_limit: Option<u64>,
     /// `eth_getBlockByNumber` returns null for this height, like a lagging node.
     hidden: Option<u64>,
+    empty_block: Option<u64>,
 }
 
 impl State {
@@ -52,7 +53,7 @@ impl State {
         B256::from(bytes)
     }
 
-    fn logs(&self, number: u64) -> [LogRow; 2] {
+    fn logs(&self, number: u64) -> impl Iterator<Item = LogRow> {
         let row = |index: u32, address: u8, topic0: u8| {
             let mut tx = [0_u8; 32];
             tx[0] = self.hash(number)[1];
@@ -71,6 +72,8 @@ impl State {
             }
         };
         [row(0, 0xb1, 0x11), row(1, 0xb2, 0x22)]
+            .into_iter()
+            .filter(move |_| self.empty_block != Some(number))
     }
 }
 
@@ -149,6 +152,10 @@ impl FollowChain {
 
     pub fn hide_block(&self, number: Option<u64>) {
         self.state.lock().unwrap().hidden = number;
+    }
+
+    pub fn omit_logs_at(&self, number: u64) {
+        self.state.lock().unwrap().empty_block = Some(number);
     }
 
     pub fn latest(&self) -> u64 {
