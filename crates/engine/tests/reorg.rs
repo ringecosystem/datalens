@@ -307,6 +307,42 @@ async fn sparse_chain(pool: &PgPool, empty: u64) -> (FollowChain, QueryEngine, R
 }
 
 #[sqlx::test(migrations = false)]
+async fn a_legacy_empty_promotion_without_a_verifiable_hash_halts_follow(pool: PgPool) {
+    let (mock, engine, registry) = sparse_chain(&pool, 100).await;
+    sqlx::query("update follow_progress set promoted_hash = null")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let store = engine.store();
+    let progress = store.list_follow(chain_id()).await.unwrap();
+    assert_eq!(progress[0].head_block, 102);
+    assert_eq!(progress[0].promoted_to, 100);
+    assert_eq!(progress[0].promoted_hash, None);
+    mock.reorg_from(100, 9);
+    mock.advance(2);
+    engine.tick_once(&ethereum()).await.unwrap();
+    assert_eq!(
+        store.follow_halt(chain_id()).await.unwrap().as_deref(),
+        Some("cannot verify the legacy promoted boundary after a fork")
+    );
+    assert!(
+        !metrics_text(&registry)
+            .contains("datalens_finality_violations_total{chain=\"ethereum\"} 1")
+    );
+    assert!(
+        store
+            .unsafe_hashes(chain_id(), range(101, 102))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.list_follow(chain_id()).await.unwrap()[0].promoted_to,
+        100
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn pre_migration_progress_still_checks_the_last_durable_log(pool: PgPool) {
     let (mock, engine, _) = sparse_chain(&pool, 101).await;
     sqlx::query("update follow_progress set promoted_hash = null")

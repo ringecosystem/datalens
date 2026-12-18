@@ -30,6 +30,7 @@ Authority: `crates/store/migrations/0001_init.sql`, `0002_unsafe_rows.sql`, `000
 
 - Each follow tick checks the unpromoted head hash with one `eth_getBlockByNumber`.
 - A fork deletes unsafe rows and rewinds `follow_progress` to replay everything after the last verified common block, including gaps that previously held no logs. `promoted_to` does not move backward.
+- If a fork leaves no verified common block at or above a legacy promotion with a missing boundary hash, follow halts until operator review. Only confirmed conflicts count as finality violations.
 - A fork at or below the highest block promoted by any follow selector on the chain is a finality violation. Follow for that chain halts and the halt is persisted. A selector's initial `from_block - 1` marks no promotion. The replacement chain's safe head can advance past an unpromoted fork without causing a violation.
 
 ## Fill

@@ -210,6 +210,12 @@ impl QueryEngine {
             self.inner.metrics.count_finality_violation(name);
             self.halt(chain, "fork reaches promoted follow data")
                 .await?;
+        } else if common < max_promoted_to {
+            self.halt(
+                chain,
+                "cannot verify the legacy promoted boundary after a fork",
+            )
+            .await?;
         } else if deeper || beyond_window {
             self.halt(chain, "fork is deeper than reorg_window_blocks")
                 .await?;
