@@ -58,7 +58,7 @@ impl EngineMetrics {
         let finality_violations = IntCounterVec::new(
             Opts::new(
                 "datalens_finality_violations_total",
-                "Forks at or below the safe head",
+                "Forks reaching promoted follow data",
             ),
             &["chain"],
         )?;

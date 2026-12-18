@@ -12,7 +12,7 @@ Import `deploy/grafana/datalens.json`. Select a Prometheus datasource. Provider 
 
 ## Follow halted
 
-`datalens_follow_halted{chain="..."}` is 1 after a fork at or below safe, or a fork deeper than the reorg window. The chain stays halted across restarts.
+`datalens_follow_halted{chain="..."}` is 1 after a fork reaches promoted follow data or exceeds the reorg window. The chain stays halted across restarts.
 
 Resume with an admin application:
 

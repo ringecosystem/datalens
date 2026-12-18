@@ -78,10 +78,7 @@ impl QueryEngine {
         }
 
         let mut canon = Canon::new(heads);
-        if let HeadCheck::Reorged = self
-            .check_heads(chain, heads, &progress, &mut canon)
-            .await?
-        {
+        if let HeadCheck::Reorged = self.check_heads(chain, &progress, &mut canon).await? {
             return Ok(());
         }
         let ids: Vec<SelectorId> = progress.iter().map(|row| row.selector_id).collect();
@@ -168,7 +165,7 @@ impl QueryEngine {
         let mut parent = (row.head_hash != B256::ZERO).then_some(row.head_hash);
         for header in &headers {
             if parent.is_some_and(|parent| parent != header.parent_hash) {
-                self.roll_back(chain, heads, header.number.saturating_sub(1), canon)
+                self.roll_back(chain, header.number.saturating_sub(1), canon)
                     .await?;
                 return Ok(Step::Reorged);
             }
@@ -183,7 +180,7 @@ impl QueryEngine {
         let mut tx = store.pool().begin().await.map_err(StoreError::from)?;
         if let Err(error) = store.insert_blocks(&mut tx, chain.id(), &headers).await {
             drop(tx);
-            return self.after_conflict(chain, heads, error, canon).await;
+            return self.after_conflict(chain, error, canon).await;
         }
         store
             .advance_follow_head(
@@ -236,7 +233,7 @@ impl QueryEngine {
                 }
             }
             if self
-                .follow_group(chain, heads, &members, span, watchers, hashes, canon)
+                .follow_group(chain, &members, span, watchers, hashes, canon)
                 .await?
                 == Step::Reorged
             {
@@ -247,11 +244,9 @@ impl QueryEngine {
         Ok(Step::Done)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn follow_group(
         &self,
         chain: &Chain,
-        heads: &Heads,
         members: &[(FollowProgress, LogSelector)],
         span: BlockRange,
         watchers: &Watchers,
@@ -312,7 +307,7 @@ impl QueryEngine {
         let mut tx = store.pool().begin().await.map_err(StoreError::from)?;
         if let Err(error) = store.insert_logs(&mut tx, chain.id(), &rows).await {
             drop(tx);
-            return self.after_conflict(chain, heads, error, canon).await;
+            return self.after_conflict(chain, error, canon).await;
         }
         for (row, _) in members {
             store
@@ -340,13 +335,12 @@ impl QueryEngine {
     async fn after_conflict(
         &self,
         chain: &Chain,
-        heads: &Heads,
         error: StoreError,
         canon: &mut Canon,
     ) -> Result<Step, Error> {
         match error {
             StoreError::Reorg { block } => {
-                self.roll_back(chain, heads, block, canon).await?;
+                self.roll_back(chain, block, canon).await?;
                 Ok(Step::Reorged)
             }
             other => Err(other.into()),
@@ -419,7 +413,7 @@ impl QueryEngine {
                 Ok(()) => tx.commit().await.map_err(StoreError::from)?,
                 Err(StoreError::Reorg { block }) => {
                     drop(tx);
-                    self.roll_back(chain, heads, block, canon).await?;
+                    self.roll_back(chain, block, canon).await?;
                     return Ok(());
                 }
                 Err(error) => return Err(error.into()),

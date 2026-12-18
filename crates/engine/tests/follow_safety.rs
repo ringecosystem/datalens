@@ -102,16 +102,18 @@ async fn a_fork_under_the_whole_reorg_window_is_rolled_back_before_follow_halts(
     assert_eq!(stored(&engine, &usdc(), 9_993, 9_994).await.len(), 2);
     let progress = engine.store().list_follow(chain_id()).await.unwrap();
     assert_eq!(progress[0].head_block, 9_994);
-    assert!(
+    assert_eq!(
         engine
             .store()
             .follow_halt(chain_id())
             .await
             .unwrap()
-            .is_some()
+            .as_deref(),
+        Some("fork is deeper than reorg_window_blocks")
     );
     let text = metrics_text(&registry);
     assert!(text.contains("datalens_follow_halted{chain=\"ethereum\"} 1"));
+    assert!(!text.contains("datalens_finality_violations_total{chain=\"ethereum\"} 1"));
 
     let response = engine
         .query(
